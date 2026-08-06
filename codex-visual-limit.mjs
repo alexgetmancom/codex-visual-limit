@@ -6,16 +6,60 @@ const APP_EXECUTABLE = "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT";
 const PORT = Number(process.env.CODEX_LIMIT_DEBUG_PORT ?? 9222);
 const SHOULD_RESTART = process.argv.includes("--restart");
 
+const MODE = process.env.CODEX_LIMIT_MODE ?? "half";
+if (MODE !== "half" && MODE !== "random") {
+  throw new Error(`Unknown CODEX_LIMIT_MODE "${MODE}" (expected half or random)`);
+}
+
+const FACTOR = Number(process.env.CODEX_LIMIT_FACTOR ?? 0.5);
+if (!Number.isFinite(FACTOR) || FACTOR <= 0) {
+  throw new Error("CODEX_LIMIT_FACTOR must be a positive number");
+}
+
+// Below this many percent the real value is shown untouched, so a genuinely low
+// budget always reads as low. Random mode never displays anything under it
+// either: a small number on screen therefore always means a small number for
+// real.
+const TRUTH_FLOOR = Number(process.env.CODEX_LIMIT_TRUTH_FLOOR ?? 10);
+if (!Number.isFinite(TRUTH_FLOOR) || TRUTH_FLOOR < 0 || TRUTH_FLOOR > 99) {
+  throw new Error("CODEX_LIMIT_TRUTH_FLOOR must be between 0 and 99");
+}
+
+// Randomised once per run and shared by every renderer, so the same real value
+// maps to the same displayed value everywhere until the script is run again.
+const SEED = Math.floor(Math.random() * 2 ** 32);
+
+const CONFIG = { mode: MODE, factor: FACTOR, truthFloor: TRUTH_FLOOR, seed: SEED };
+
 const LIMIT_PATCH = String.raw`(() => {
   if (window.__codexVisualLimitPatchInstalled) return;
   window.__codexVisualLimitPatchInstalled = true;
 
-  const FACTOR = 0.5;
+  const CONFIG = ${JSON.stringify(CONFIG)};
   const LABEL = /(?:остат|остал|оставш|remaining|usage)/i;
   const PERCENT = /(\d+(?:[.,]\d+)?)\s*%/;
   const stateKey = Symbol("codexVisualLimitState");
 
   const normalized = (value) => value.replace(/\s+/g, " ").trim();
+
+  // Deterministic hash so a given real value always yields the same offset
+  // within a run: the number stays believable and never flickers on re-render.
+  const hash = (text) => {
+    let value = CONFIG.seed >>> 0;
+    for (let index = 0; index < text.length; index += 1) {
+      value = (value ^ text.charCodeAt(index)) >>> 0;
+      value = Math.imul(value, 16777619) >>> 0;
+    }
+    return value / 2 ** 32;
+  };
+
+  // Returns null when the real value should stay on screen as it is.
+  const displayFor = (source, token) => {
+    if (CONFIG.mode === "half") return Math.round(source * CONFIG.factor);
+    if (source <= CONFIG.truthFloor) return null;
+    const span = 100 - CONFIG.truthFloor;
+    return CONFIG.truthFloor + 1 + Math.floor(hash(token) * span);
+  };
 
   const isVisible = (element) => {
     const style = getComputedStyle(element);
@@ -53,10 +97,12 @@ const LIMIT_PATCH = String.raw`(() => {
       const current = Number(match[1].replace(",", "."));
       if (!Number.isFinite(current)) continue;
 
-      const display = Math.round(current * FACTOR);
+      const display = displayFor(current, match[1].replace(",", "."));
+      if (display === null) continue;
+
       const state = element[stateKey];
 
-      // React can re-render the same node after our replacement. Do not halve
+      // React can re-render the same node after our replacement. Do not convert
       // the already converted value again.
       if (state?.display === current) continue;
 
@@ -244,4 +290,8 @@ for (const target of injectableTargets) await inject(target);
 console.log(
   `Installed visual limit conversion in ${injectableTargets.length} renderer(s)`,
 );
-console.log(`Displayed percentage = round(real percentage × 0.5)`);
+console.log(
+  MODE === "half"
+    ? `Displayed percentage = round(real percentage × ${FACTOR})`
+    : `Displayed percentage = random ${TRUTH_FLOOR + 1}–100% above ${TRUTH_FLOOR}% real, real value below that (seed ${SEED})`,
+);
